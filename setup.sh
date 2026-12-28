@@ -99,13 +99,13 @@ check() { # description, then the command that must succeed
 }
 
 unbound_answers() { [ -n "$(dig +short +time=5 +tries=2 example.com @127.0.0.1 -p 5335)" ]; }
-dnssec_passes_good_names() { dig +ad +time=5 dnssec.works @127.0.0.1 -p 5335 | grep -q 'flags:.* ad'; }
-dnssec_blocks_forged_names() { dig +time=5 fail01.dnssec.works @127.0.0.1 -p 5335 | grep -q SERVFAIL; }
+dnssec_passes_good_names() { grep -q 'flags:.* ad' <<<"$(dig +ad +time=5 dnssec.works @127.0.0.1 -p 5335)"; }
+dnssec_blocks_forged_names() { grep -q SERVFAIL <<<"$(dig +time=5 fail01.dnssec.works @127.0.0.1 -p 5335)"; }
 pihole_answers() { [ -n "$(dig +short +time=5 +tries=2 example.com @127.0.0.1)" ]; }
 pihole_blocks_ads() { [ "$(dig +short +time=5 +tries=2 doubleclick.net @127.0.0.1)" = 0.0.0.0 ]; }
-pihole_uses_unbound() { sudo pihole-FTL --config dns.upstreams | grep -q '127.0.0.1#5335'; }
+pihole_uses_unbound() { grep -qF '127.0.0.1#5335' <<<"$(sudo pihole-FTL --config dns.upstreams)"; }
 tailscale_connected() { tailscale status --peers=false; }
-firewall_on() { sudo ufw status | grep -q 'Status: active'; }
+firewall_on() { grep -q 'Status: active' <<<"$(sudo ufw status)"; }
 
 check_resolver() {
   check "Unbound answers lookups" unbound_answers
