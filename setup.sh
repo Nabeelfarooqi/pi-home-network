@@ -1,120 +1,132 @@
-Pi-Hole + Tailscale + Unbound + UFW Network-Wide Ad Blocker
+#!/usr/bin/env bash
+# Sets up Pi-hole, Unbound, Tailscale and UFW on a Raspberry Pi.
+#
+#   ./setup.sh             install everything (safe to run again)
+#   ./setup.sh --dry-run   show each command without running it
+#   ./setup.sh --check     test a finished install
+set -euo pipefail
 
-A Raspberry Pi setup that blocks ads across your entire network, extends protection anywhere via VPN, uses recursive DNS for privacy, and secures the Pi with a firewall.
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dry_run=false
 
-Hardware Required
-- Raspberry Pi Zero 2 W
-- Micro SD card
-- Power supply
+say() { printf '\n== %s\n' "$*"; }
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
-Step 1: Flash the SD Card
+run() {
+  if $dry_run; then
+    printf '  '; printf '%q ' "$@"; printf '\n'
+  else
+    "$@"
+  fi
+}
 
-1. Download and install Raspberry Pi Imager from raspberrypi.com/software onto your Mac or whatever device you are using
-2. Insert your Micro SD card into your device
-3. Open the Imager and select your device, Pi Zero 2 W
-4. Before writing, configure the following settings:
-   - Set a username and hostname, for example username@hostname.local
-   - Enable SSH
-   - Enter your WiFi SSID and password
-5. Write the image to the SD card
-6. Once finished, eject the SD card and insert it into your Pi
-7. Plug the Pi into a power supply
+# Save the installer to a file before running it, so a dropped download can't run half a script.
+run_installer() {
+  local url="$1" shell="$2"
+  if $dry_run; then
+    printf '  download %s and run it with %s\n' "$url" "$shell"
+    return
+  fi
+  local file
+  file="$(mktemp)"
+  curl -fsSL --proto '=https' "$url" -o "$file" || { rm -f "$file"; fail "Couldn't download $url"; }
+  "$shell" "$file" || { rm -f "$file"; fail "The installer from $url failed"; }
+  rm -f "$file"
+}
 
-Step 2: Connect to Your Pi via SSH
+# The home network this Pi is on, such as 192.168.1.0/24.
+home_network() {
+  local interface
+  interface="$(ip -4 route show default | awk '{print $5; exit}')"
+  [ -n "$interface" ] || return 1
+  ip -4 route show dev "$interface" scope link | awk '$1 ~ /\// {print $1; exit}'
+}
 
-From your Mac terminal run:
+install_all() {
+  local network
+  network="${HOME_NETWORK:-$(home_network || true)}"
+  [ -n "$network" ] || fail "Couldn't find your home network. Run: HOME_NETWORK=192.168.1.0/24 ./setup.sh"
 
-ssh username@hostname.local
+  say "1/5 Updating the system"
+  run sudo apt-get update
+  run sudo apt-get upgrade -y
+  run sudo apt-get install -y curl dnsutils unbound ufw
 
-When prompted type yes to confirm the connection. Enter your password and you should be connected.
+  say "2/5 Unbound, the private DNS resolver"
+  run sudo install -m 0644 "$here/config/unbound-pi-hole.conf" /etc/unbound/unbound.conf.d/pi-hole.conf
+  run sudo unbound-checkconf
+  run sudo systemctl enable unbound
+  run sudo systemctl restart unbound
 
-Step 3: Set a Static IP
+  say "3/5 Pi-hole, the ad blocker (answer its questions on screen; any upstream DNS is fine)"
+  if command -v pihole >/dev/null 2>&1; then
+    echo "  Already installed. Run 'sudo pihole -up' to update it."
+  else
+    run_installer https://install.pi-hole.net bash
+  fi
+  # Replace whichever upstream was picked with the local Unbound.
+  run sudo pihole-FTL --config dns.upstreams '["127.0.0.1#5335"]'
 
-Pi-Hole works best with a static IP so its address never changes on your network.
+  say "4/5 Tailscale, the VPN (open the link it prints to sign in)"
+  if ! command -v tailscale >/dev/null 2>&1; then
+    run_installer https://tailscale.com/install.sh sh
+  fi
+  # The Pi keeps its own DNS. Otherwise it would try to ask itself through the VPN.
+  run sudo tailscale up --accept-dns=false
 
-1. Open your router settings via your router app or by navigating to your router IP in a browser. Common addresses are 192.168.1.1, 192.168.0.1, or 10.0.0.1
-2. Find the IP reservation or DHCP reservation setting
-3. Reserve a static IP for your Raspberry Pi
-4. Note this IP down, you will need it during Pi-Hole setup
+  say "5/5 UFW, the firewall (home network: $network)"
+  run sudo ufw default deny incoming
+  run sudo ufw default allow outgoing
+  run sudo ufw limit from "$network" to any port 22 proto tcp comment 'SSH from home'
+  run sudo ufw allow from "$network" to any port 53 comment 'DNS from home'
+  run sudo ufw allow from "$network" to any port 80,443 proto tcp comment 'Pi-hole page from home'
+  run sudo ufw allow in on tailscale0 comment 'Tailscale devices'
+  run sudo ufw --force enable
 
-No port forwarding is needed. Tailscale handles remote access without it.
+  say "Done"
+  echo "Next: set your router's DNS server to this Pi, then run ./setup.sh --check"
+}
 
-Step 4: Run the Setup Script
+failures=0
+check() { # description, then the command that must succeed
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'ok    %s\n' "$name"
+  else
+    printf 'FAIL  %s\n' "$name"
+    failures=$((failures + 1))
+  fi
+}
 
-Once connected to your Pi via SSH run:
+unbound_answers() { [ -n "$(dig +short +time=5 +tries=2 example.com @127.0.0.1 -p 5335)" ]; }
+dnssec_passes_good_names() { grep -q 'flags:.* ad' <<<"$(dig +ad +time=5 dnssec.works @127.0.0.1 -p 5335)"; }
+dnssec_blocks_forged_names() { grep -q SERVFAIL <<<"$(dig +time=5 fail01.dnssec.works @127.0.0.1 -p 5335)"; }
+pihole_answers() { [ -n "$(dig +short +time=5 +tries=2 example.com @127.0.0.1)" ]; }
+pihole_blocks_ads() { [ "$(dig +short +time=5 +tries=2 doubleclick.net @127.0.0.1)" = 0.0.0.0 ]; }
+pihole_uses_unbound() { grep -qF '127.0.0.1#5335' <<<"$(sudo pihole-FTL --config dns.upstreams)"; }
+tailscale_connected() { tailscale status --peers=false; }
+firewall_on() { grep -q 'Status: active' <<<"$(sudo ufw status)"; }
 
-chmod +x setup.sh
-./setup.sh
+check_resolver() {
+  check "Unbound answers lookups" unbound_answers
+  check "DNSSEC accepts a properly signed name" dnssec_passes_good_names
+  check "DNSSEC rejects a forged name" dnssec_blocks_forged_names
+}
 
-The script will walk you through installing Pi-Hole, Tailscale, Unbound, and UFW in order. During the Pi-Hole installer you will be prompted to:
-- Confirm your static IP
-- Choose an upstream DNS provider, select Cloudflare or research other options like Google or OpenDNS
-- Choose a privacy level, select Level 2 - Hide domains and clients
+check_all() {
+  check_resolver
+  check "Pi-hole answers lookups" pihole_answers
+  check "Pi-hole sends its lookups to Unbound" pihole_uses_unbound
+  check "Pi-hole blocks an ad domain" pihole_blocks_ads
+  check "Tailscale is connected" tailscale_connected
+  check "The firewall is on" firewall_on
+}
 
-The script is intended for a fresh install. It is safe to rerun as Pi-Hole will just update if already installed.
-
-Step 5: Set Pi-Hole Web Interface Password
-
-At the end of the Pi-Hole installation the terminal will display a temporary password for the web interface. You can use this to log in or set your own with:
-
-sudo pihole setpassword
-
-Then access the web interface at:
-
-http://YOUR_PI_IP/admin
-
-Step 6: Authenticate Tailscale
-
-After Pi-Hole installs the script will run Tailscale and output an authentication link. Open it in your browser to authenticate. Once done your Pi will appear in your Tailscale dashboard.
-
-Step 7: Configure Tailscale DNS
-
-1. Open your Tailscale dashboard at https://login.tailscale.com/admin
-2. Copy the IP address of your Pi from the devices list
-3. Navigate to the DNS tab
-4. Under Nameservers click Add nameserver then Custom
-5. Paste your Pi Tailscale IP and save
-6. Enable Override DNS servers
-
-This routes all DNS traffic through your Pi-Hole when connected to Tailscale, giving you network-wide ad blocking from anywhere.
-
-Step 8: Configure Unbound as Recursive DNS
-
-After the script runs, point Pi-Hole to use Unbound instead of an upstream provider like Cloudflare.
-
-1. Go to your Pi-Hole admin panel at http://YOUR_PI_IP/admin
-2. Navigate to Settings then DNS
-3. Uncheck all upstream DNS providers
-4. Under Custom DNS servers add: 127.0.0.1#5335
-5. Save
-
-To verify Unbound is working run:
-
-dig pi-hole.net @127.0.0.1 -p 5335
-
-You should see NOERROR in the response.
-
-Step 9: UFW Firewall
-
-The script automatically configures UFW with the following rules:
-- Blocks all unsolicited incoming traffic
-- Allows SSH, DNS, HTTP, HTTPS
-- Allows all Tailscale traffic
-
-To check firewall status at any time run:
-
-sudo ufw status
-
-Step 10: Add Additional Blocklists (Optional)
-
-1. Go to Pi-Hole admin panel
-2. Navigate to Group Management then Adlists
-3. Paste a raw blocklist URL and click Add
-4. Go to Tools then Update Gravity to apply
-
-Recommended blocklist:
-https://raw.githubusercontent.com/hagezi/dns-blocklists/main/hosts/pro.txt
-
-After adding lists run:
-
-sudo pihole -g
+case "${1:-}" in
+  "") [ "$(uname -s)" = Linux ] || fail "Run this on the Raspberry Pi, not on your computer"
+      install_all ;;
+  --dry-run) dry_run=true; install_all ;;
+  --check) check_all; [ "$failures" -eq 0 ] || exit 1 ;;
+  --check-resolver) check_resolver; [ "$failures" -eq 0 ] || exit 1 ;; # used by the automated test
+  *) sed -n '2,6p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,25 @@
+name: Checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Lint the scripts
+        run: shellcheck setup.sh tests/*.sh
+      - name: Check the install plan
+        run: tests/dry-run.sh
+      - name: Run Unbound with this configuration and test DNSSEC
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unbound dnsutils
+          sudo install -m 0644 config/unbound-pi-hole.conf /etc/unbound/unbound.conf.d/pi-hole.conf
+          sudo unbound-checkconf
+          sudo systemctl restart unbound
+          ./setup.sh --check-resolver
