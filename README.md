@@ -1,86 +1,69 @@
-#!/bin/bash
+# Raspberry Pi network stack
 
-echo "================================================"
-echo "   Pi-Hole + Tailscale + Unbound + UFW Setup"
-echo "================================================"
-echo ""
+One script that turns a Raspberry Pi into a private DNS server for a whole home. It blocks ads and trackers on every device, looks names up without relying on Google or Cloudflare, and keeps working away from home through a VPN.
 
-# Update system
-echo "[1/5] Updating system packages..."
-sudo apt update && sudo apt upgrade -y
-echo ""
+[![Checks](https://github.com/Nabeelfarooqi/pi-home-network/actions/workflows/checks.yml/badge.svg)](https://github.com/Nabeelfarooqi/pi-home-network/actions/workflows/checks.yml)
 
-# Install Pi-Hole
-echo "[2/5] Installing Pi-Hole..."
-echo "      The installer will ask you some questions:"
-echo "      - Confirm your static IP when prompted"
-echo "      - Choose Cloudflare as your DNS provider"
-echo "      - Choose Level 2 for privacy settings"
-echo ""
-curl -sSL https://install.pi-hole.net | bash
-echo ""
+I run this on a Raspberry Pi Zero 2 W.
 
-# Install Tailscale
-echo "[3/5] Installing Tailscale..."
-curl -fsSL https://tailscale.com/install.sh | sh
-echo ""
+```mermaid
+flowchart LR
+    home[Phones, laptops, TVs] -->|DNS| pihole
+    away[Phone away from home] -->|Tailscale VPN| pihole
+    subgraph Raspberry Pi
+        ufw{{UFW firewall}} --- pihole[Pi-hole: blocks ads]
+        pihole -->|port 5335| unbound[Unbound: checks DNSSEC]
+    end
+    unbound --> root[Root and authoritative servers]
+```
 
-# Start Tailscale
-echo "      A link will appear — open it in your browser to authenticate."
-echo ""
-sudo tailscale up
-echo ""
+| Part | Job |
+| --- | --- |
+| [Pi-hole](https://pi-hole.net) | Answers DNS for the network and refuses ad and tracker domains |
+| [Unbound](https://nlnetlabs.nl/projects/unbound/about/) | Finds the real answers itself and rejects forged ones with DNSSEC |
+| [Tailscale](https://tailscale.com) | Encrypted access from anywhere, with no ports opened on the router |
+| [UFW](https://help.ubuntu.com/community/UFW) | Blocks everything except the home network and Tailscale |
 
-# Install and configure Unbound
-echo "[4/5] Installing and configuring Unbound..."
-sudo apt install unbound -y
+## Before you start
 
-sudo tee /etc/unbound/unbound.conf.d/pi-hole.conf > /dev/null <<EOF
-server:
-    verbosity: 0
-    interface: 127.0.0.1
-    port: 5335
-    do-ip4: yes
-    do-udp: yes
-    do-tcp: yes
-    do-ip6: no
-    prefer-ip6: no
-    harden-glue: yes
-    harden-dnssec-stripped: yes
-    use-caps-for-id: no
-    edns-buffer-size: 1232
-    prefetch: yes
-    num-threads: 1
-    so-rcvbuf: 1m
-    private-address: 192.168.0.0/16
-    private-address: 169.254.0.0/16
-    private-address: 172.16.0.0/12
-    private-address: 10.0.0.0/8
-    private-address: fd00::/8
-    private-address: fe80::/10
-EOF
+1. Flash Raspberry Pi OS Lite with [Raspberry Pi Imager](https://www.raspberrypi.com/software/). In its settings, choose a username and hostname, turn on SSH and enter your Wi-Fi details.
+2. In your router's settings, reserve a fixed IP address for the Pi.
+3. Connect with `ssh username@hostname.local`.
 
-sudo service unbound restart
-echo ""
-echo "      Unbound installed. Remember to point Pi-Hole DNS to 127.0.0.1#5335"
-echo ""
+## Install
 
-# Install and configure UFW
-echo "[5/5] Setting up UFW firewall..."
-sudo apt install ufw -y
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-sudo ufw allow ssh
-sudo ufw allow 53
-sudo ufw allow 80
-sudo ufw allow 443
-sudo ufw allow in on tailscale0
-sudo ufw enable
-echo ""
+```bash
+sudo apt install -y git
+git clone https://github.com/Nabeelfarooqi/pi-home-network.git
+cd pi-home-network
+./setup.sh --dry-run   # see every command first
+./setup.sh
+```
 
-echo "================================================"
-echo "   Setup complete!"
-echo "   Pi-Hole admin: http://YOUR_PI_IP/admin"
-echo "   Point Pi-Hole DNS to: 127.0.0.1#5335"
-echo "   Don't forget to configure DNS in Tailscale dashboard!"
-echo "================================================"
+Pi-hole's installer asks a few questions. Any upstream DNS choice is fine, because the script then points Pi-hole at Unbound. Tailscale prints a link for signing in. It is safe to run the script again.
+
+## Finish up
+
+1. **Use it at home.** Set your router's DNS server to the Pi's address.
+2. **Use it away from home.** In the [Tailscale DNS settings](https://login.tailscale.com/admin/dns), add the Pi's Tailscale address as a nameserver and turn on **Override DNS servers**.
+3. **Set the admin password** with `sudo pihole setpassword`, then open `http://YOUR_PI_IP/admin`.
+4. **Test everything:**
+
+```bash
+./setup.sh --check
+```
+
+It confirms that lookups work, DNSSEC rejects a forged domain, Pi-hole blocks an ad domain through Unbound, the VPN is connected and the firewall is on.
+
+## Design choices
+
+- **DNS is never public.** The firewall accepts DNS, SSH and the admin page only from the home network and Tailscale. An open DNS server can be abused to attack other people.
+- **SSH attempts are rate limited**, and SSH is allowed before the firewall turns on, so the script can't lock you out.
+- **Installers are downloaded completely before they run**, so a dropped connection can't run half a script. They still come from Pi-hole and Tailscale, so you are trusting those projects.
+- **Home addresses are filtered from public DNS answers**, which stops websites from using DNS rebinding to reach devices inside the home.
+
+If your Pi joins several networks, name the right one: `HOME_NETWORK=192.168.1.0/24 ./setup.sh`.
+
+## Automated tests
+
+On every push, GitHub lints the scripts, checks that no firewall rule is open to everyone, then runs Unbound with this configuration and tests real DNSSEC lookups. Pi-hole, Tailscale and the firewall need a real Pi, so `--check` covers those.
